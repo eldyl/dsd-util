@@ -38,7 +38,7 @@
     in
     {
       overlays.default = final: prev: {
-        dsd-util = self.packages.${final.system}.default;
+        dsd-util = self.packages.${final.stdenv.hostPlatform.system}.default;
       };
 
       formatter = forAllSystems ({ pkgs, ... }: pkgs.nixfmt);
