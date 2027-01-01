@@ -1,8 +1,8 @@
 use crate::deployer;
-use crate::printer::{color_println, color_println_fmt, Color};
+use crate::printer::{Color, color_println, color_println_fmt};
 use crate::utils::{
-    get_containers_from_stack, is_terminal, kill_containers, list_containers, parse_inspect_data,
-    parse_stats_data, spawn_container_logger, update_container_by_name, InspectData, StatsData,
+    InspectData, StatsData, is_terminal, kill_containers, list_containers, parse_inspect_data,
+    parse_stats_data, resolve_containers, spawn_container_logger, update_container_by_name,
 };
 use anyhow::Context;
 use std::collections::hash_map::HashMap;
@@ -52,33 +52,12 @@ pub fn logs(
 ) -> anyhow::Result<()> {
     let use_color = is_terminal();
 
-    let containers = if all {
-        let container_ids = list_containers()?;
+    let containers = resolve_containers(containers, stacks, all)?;
 
-        if container_ids.is_empty() {
-            if use_color {
-                color_println(Color::Red, "No containers running");
-            } else {
-                println!("No containers running");
-            }
-            return Ok(());
-        }
-
-        container_ids
-    } else if let Some(containers) = containers {
-        containers
-    } else if let Some(stacks) = stacks {
-        let mut containers = vec![];
-
-        for stack in &stacks {
-            let container_names = get_containers_from_stack(stack)?;
-            containers.extend(container_names);
-        }
-
-        containers
-    } else {
-        anyhow::bail!("Must specify containers, use --stacks (-s) or use --all (-a)")
-    };
+    if containers.is_empty() {
+        print_no_containers(use_color);
+        return Ok(());
+    }
 
     if use_color {
         color_println(
@@ -169,30 +148,28 @@ pub fn nuke(project_dir: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn print_no_containers(use_color: bool) {
+    if use_color {
+        color_println(Color::Red, "No containers found");
+    } else {
+        println!("No containers found");
+    }
+}
+
 /// Restarts specified docker containers
 pub fn restart(
     containers: Option<Vec<String>>,
     stacks: Option<Vec<String>>,
     all: bool,
 ) -> anyhow::Result<()> {
-    let containers = if all {
-        list_containers()?
-    } else if let Some(containers) = containers {
-        containers
-    } else if let Some(stacks) = stacks {
-        let mut containers = vec![];
-
-        for stack in &stacks {
-            let container_names = get_containers_from_stack(stack)?;
-            containers.extend(container_names);
-        }
-
-        containers
-    } else {
-        anyhow::bail!("Must specify containers, use --stacks (-s) or use --all (-a)")
-    };
+    let containers = resolve_containers(containers, stacks, all)?;
 
     let use_color = is_terminal();
+
+    if containers.is_empty() {
+        print_no_containers(use_color);
+        return Ok(());
+    }
 
     for container in &containers {
         if use_color {
@@ -233,33 +210,12 @@ pub fn stats(
     all: bool,
 ) -> anyhow::Result<()> {
     let use_color = is_terminal();
-    let containers = if all {
-        let container_ids = list_containers()?;
+    let containers = resolve_containers(containers, stacks, all)?;
 
-        if container_ids.is_empty() {
-            if use_color {
-                color_println(Color::Red, "No containers running");
-            } else {
-                println!("No containers running");
-            }
-            return Ok(());
-        }
-
-        container_ids
-    } else if let Some(containers) = containers {
-        containers
-    } else if let Some(stacks) = stacks {
-        let mut containers = vec![];
-
-        for stack in &stacks {
-            let container_names = get_containers_from_stack(stack)?;
-            containers.extend(container_names);
-        }
-
-        containers
-    } else {
-        anyhow::bail!("Must specify containers, use --stacks (-s) or use --all (-a)")
-    };
+    if containers.is_empty() {
+        print_no_containers(use_color);
+        return Ok(());
+    }
 
     // stats format from docker cli
     let stats_output = Command::new(DOCKER)
@@ -281,7 +237,7 @@ pub fn stats(
         "{{if index .State \"Health\"}}{{.State.Health.Status}}{{else}}N/A{{end}},",
         "{{.State.StartedAt}},",
         "{{if .NetworkSettings.Ports}}{{range $key, $value := .NetworkSettings.Ports}}{{$key}}{{if $value}}:{{(index $value 0).HostPort}}{{end}} {{end}}{{else}}N/A{{end}}"
-        );
+    );
 
     let inspect_output = Command::new(DOCKER)
         .arg("inspect")
@@ -431,24 +387,14 @@ pub fn update(
     stacks: Option<Vec<String>>,
     all: bool,
 ) -> anyhow::Result<()> {
-    let containers = if all {
-        list_containers()?
-    } else if let Some(containers) = containers {
-        containers
-    } else if let Some(stacks) = stacks {
-        let mut containers = vec![];
-
-        for stack in &stacks {
-            let container_names = get_containers_from_stack(stack)?;
-            containers.extend(container_names);
-        }
-
-        containers
-    } else {
-        anyhow::bail!("Must specify containers, use --stacks (-s) or use --all (-a)")
-    };
+    let containers = resolve_containers(containers, stacks, all)?;
 
     let use_color = is_terminal();
+
+    if containers.is_empty() {
+        print_no_containers(use_color);
+        return Ok(());
+    }
 
     let mut num_containers_updated = 0;
 
