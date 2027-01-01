@@ -1,8 +1,8 @@
 use crate::commands::DOCKER;
-use crate::printer::{color_println, color_println_fmt, Color};
+use crate::printer::{Color, color_println, color_println_fmt};
 use anyhow::Context;
 use chrono::{DateTime, Local, Utc};
-use std::io::{BufRead, BufReader, IsTerminal};
+use std::io::{BufRead, BufReader, IsTerminal, Read};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -11,9 +11,62 @@ pub fn is_terminal() -> bool {
     std::io::stdout().is_terminal()
 }
 
+const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
+
 /// Gets the current time on the system in readable format
 pub fn get_timestamp() -> String {
-    Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+    Local::now().format(TIMESTAMP_FORMAT).to_string()
+}
+
+/// Splits a `docker logs --timestamps` line into a local, readable timestamp
+/// and the message. Returns `None` if the line has no valid RFC 3339 prefix.
+fn parse_docker_log_line(line: &str) -> Option<(String, &str)> {
+    let (timestamp, message) = line.split_once(' ').unwrap_or((line, ""));
+    let timestamp = DateTime::parse_from_rfc3339(timestamp).ok()?;
+
+    Some((
+        timestamp
+            .with_timezone(&Local)
+            .format(TIMESTAMP_FORMAT)
+            .to_string(),
+        message,
+    ))
+}
+
+/// Formats a raw docker log line as `[timestamp | container] message`
+fn format_log_line(line: &str, container_name: &str, use_color: bool) -> String {
+    let (timestamp, message) =
+        parse_docker_log_line(line).unwrap_or_else(|| (get_timestamp(), line));
+
+    if use_color {
+        format!(
+            "[{} | {}] {}",
+            color_println_fmt(Color::Cyan, &timestamp),
+            color_println_fmt(Color::Green, container_name),
+            message
+        )
+    } else {
+        format!("[{timestamp} | {container_name}] {message}")
+    }
+}
+
+/// Forwards each line from `reader` to `tx`, formatted as a log line
+fn spawn_log_forwarder(
+    reader: impl Read + Send + 'static,
+    container_name: Arc<String>,
+    use_color: bool,
+    tx: std::sync::mpsc::Sender<String>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            if tx
+                .send(format_log_line(&line, &container_name, use_color))
+                .is_err()
+            {
+                break; // Receiver closed
+            }
+        }
+    })
 }
 
 /// Lists currently running docker containers
@@ -171,6 +224,7 @@ pub fn spawn_container_logger(
             .args([
                 "logs",
                 &container_name,
+                "--timestamps",
                 "--tail",
                 &tail.to_string(),
                 "--follow",
@@ -195,70 +249,22 @@ pub fn spawn_container_logger(
 
         let mut handles: Vec<std::thread::JoinHandle<()>> = vec![];
 
-        // handle stdout
         if let Some(stdout) = logs_process.stdout.take() {
-            let tx_stdout = tx.clone();
-            let container_name_stdout = Arc::clone(&container_name);
-            let handle_stdout = std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
-                    if tx_stdout
-                        .send(if use_color {
-                            format!(
-                                "[{} | {}] {}",
-                                color_println_fmt(Color::Cyan, &get_timestamp()),
-                                color_println_fmt(Color::Green, &container_name_stdout),
-                                line
-                            )
-                        } else {
-                            format!(
-                                "[{} | {}] {}",
-                                &get_timestamp(),
-                                &container_name_stdout,
-                                line
-                            )
-                        })
-                        .is_err()
-                    {
-                        break; // Receiver closed
-                    }
-                }
-            });
-
-            handles.push(handle_stdout);
+            handles.push(spawn_log_forwarder(
+                stdout,
+                Arc::clone(&container_name),
+                use_color,
+                tx.clone(),
+            ));
         }
 
-        // handle stderr
         if let Some(stderr) = logs_process.stderr.take() {
-            let tx_stderr = tx.clone();
-            let container_name_stderr = Arc::clone(&container_name);
-            let handle_stderr = std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    if tx_stderr
-                        .send(if use_color {
-                            format!(
-                                "[{} | {}] {}",
-                                color_println_fmt(Color::Cyan, &get_timestamp()),
-                                color_println_fmt(Color::Green, &container_name_stderr),
-                                line
-                            )
-                        } else {
-                            format!(
-                                "[{} | {}] {}",
-                                &get_timestamp(),
-                                &container_name_stderr,
-                                line
-                            )
-                        })
-                        .is_err()
-                    {
-                        break; // Receiver closed
-                    }
-                }
-            });
-
-            handles.push(handle_stderr);
+            handles.push(spawn_log_forwarder(
+                stderr,
+                Arc::clone(&container_name),
+                use_color,
+                tx.clone(),
+            ));
         }
 
         for handle in handles {
@@ -342,4 +348,42 @@ fn calc_uptime(start_time: &str) -> anyhow::Result<String> {
     };
 
     Ok(uptime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_docker_timestamp_into_local_time() {
+        let line = "2027-01-01T11:23:41.123456789Z hello world";
+        let (timestamp, message) = parse_docker_log_line(line).unwrap();
+
+        let expected = DateTime::parse_from_rfc3339("2027-01-01T11:23:41Z")
+            .unwrap()
+            .with_timezone(&Local)
+            .format(TIMESTAMP_FORMAT)
+            .to_string();
+
+        assert_eq!(timestamp, expected);
+        assert_eq!(message, "hello world");
+    }
+
+    #[test]
+    fn parses_timestamp_with_empty_message() {
+        let (_, message) = parse_docker_log_line("2027-01-01T11:23:41.000000000Z").unwrap();
+        assert_eq!(message, "");
+    }
+
+    #[test]
+    fn rejects_lines_without_timestamp() {
+        assert!(parse_docker_log_line("plain log line").is_none());
+        assert!(parse_docker_log_line("").is_none());
+    }
+
+    #[test]
+    fn falls_back_to_raw_line_without_timestamp() {
+        let output = format_log_line("plain log line", "web", false);
+        assert!(output.ends_with("| web] plain log line"));
+    }
 }
