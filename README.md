@@ -1,6 +1,7 @@
-# dsd-util 
+# dsd-util
 
-This is a simple tool for my homelab that I use with [docker-stack-deploy](https://github.com/wez/docker-stack-deploy).
+This is a simple tool for my homelab that I use with
+[docker-stack-deploy](https://github.com/wez/docker-stack-deploy).
 
 ```bash
 A simple helper for managing your docker-stack-deploy containers.

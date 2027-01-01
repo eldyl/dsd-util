@@ -111,6 +111,32 @@ pub fn kill_containers(container_ids: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves the target containers from the shared `containers` / `--stacks` / `--all`
+/// args, without duplicates
+pub fn resolve_containers(
+    containers: Option<Vec<String>>,
+    stacks: Option<Vec<String>>,
+    all: bool,
+) -> anyhow::Result<Vec<String>> {
+    let mut containers = if all {
+        list_containers()?
+    } else if let Some(containers) = containers {
+        containers
+    } else if let Some(stacks) = stacks {
+        let mut containers = vec![];
+        for stack in &stacks {
+            containers.extend(get_containers_from_stack(stack)?);
+        }
+        containers
+    } else {
+        anyhow::bail!("Must specify containers, use --stacks (-s) or use --all (-a)")
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    containers.retain(|c| seen.insert(c.clone()));
+    Ok(containers)
+}
+
 /// Gets container names from a given stack
 pub fn get_containers_from_stack(stack: &str) -> anyhow::Result<Vec<String>> {
     let output = Command::new(DOCKER)
